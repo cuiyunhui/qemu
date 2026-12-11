@@ -24,7 +24,7 @@ static QTestState *cbqri_start(bool inactive_entry)
 {
     return qtest_initf(
         "-machine virt -nodefaults -display none "
-        "-device riscv.cbqri.bandwidth,mmio_base=0x%x,max_rcids=8,"
+        "-device riscv.cbqri.bandwidth,id=bw,mmio_base=0x%x,max_rcids=8,"
         "nbwblks=16,mrbwb=8,inactive-entry=%s",
         CBQRI_BASE, inactive_entry ? "on" : "off");
 }
@@ -33,7 +33,7 @@ static QTestState *cbqri_start_code_only(void)
 {
     return qtest_initf(
         "-machine virt -nodefaults -display none "
-        "-device riscv.cbqri.bandwidth,mmio_base=0x%x,max_rcids=8,"
+        "-device riscv.cbqri.bandwidth,id=bw,mmio_base=0x%x,max_rcids=8,"
         "nbwblks=16,mrbwb=8,inactive-entry=on,at_data=off,"
         "at_code=on",
         CBQRI_BASE);
@@ -271,7 +271,7 @@ static void test_reset_without_at(void)
 {
     QTestState *qts = qtest_initf(
         "-machine virt -nodefaults -display none "
-        "-device riscv.cbqri.bandwidth,mmio_base=0x%x,max_rcids=8,"
+        "-device riscv.cbqri.bandwidth,id=bw,mmio_base=0x%x,max_rcids=8,"
         "nbwblks=16,mrbwb=8,inactive-entry=on,at_data=off,at_code=off",
         CBQRI_BASE);
     unsigned int rcid;
@@ -287,11 +287,137 @@ static void test_reset_without_at(void)
     qtest_quit(qts);
 }
 
+
+static uint64_t effective_alloc(QTestState *qts, unsigned int rcid,
+                                unsigned int at)
+{
+    g_autofree char *property =
+        g_strdup_printf("effective-allocation[%u][%u]", rcid, at);
+    QDict *response = qtest_qmp(
+        qts, "{ 'execute': 'qom-get', 'arguments': "
+        "{ 'path': '/machine/peripheral/bw', 'property': %s } }", property);
+    g_assert(qdict_haskey(response, "return"));
+    uint64_t value = qdict_get_uint(response, "return");
+
+    qobject_unref(response);
+    return value;
+}
+
+static void test_shared_entry(unsigned int target, unsigned int sharer)
+{
+    QTestState *qts = cbqri_start(true);
+    uint64_t shared = shared_alloc_value(target) |
+                      bw_alloc_value(UINT16_MAX, UINT8_MAX);
+
+    g_assert_cmpuint(config_limit_raw(qts, 1, target,
+                     unique_alloc_value(4, 7, sharer)), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit_raw(qts, 1, sharer, shared), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(read_limit(qts, 1, sharer), ==, shared);
+    g_assert_cmphex(effective_alloc(qts, 1, sharer), ==, bw_alloc_value(4, 7));
+
+    /* The ignored fields in the sharer do not consume any reserved budget. */
+    g_assert_cmpuint(config_limit(qts, 2, 0, 4, 7), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit(qts, 3, 0, 1, 7), ==,
+                     BC_ALLOC_STATUS_INVAL_BLKS);
+    g_assert_cmpuint(config_limit_raw(qts, 1, target,
+                     unique_alloc_value(0, 0, sharer)), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(read_limit(qts, 1, sharer), ==, shared);
+    g_assert_cmphex(effective_alloc(qts, 1, target), ==, 0);
+    g_assert_cmphex(effective_alloc(qts, 1, sharer), ==, 0);
+    g_assert_cmpuint(config_limit(qts, 3, 0, 4, 7), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+
+    /* Reactivation with no reservation follows the same sharing relation. */
+    g_assert_cmpuint(config_limit(qts, 1, target, 0, 3), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(effective_alloc(qts, 1, sharer), ==, bw_alloc_value(0, 3));
+    g_assert_cmphex(read_limit(qts, 1, sharer), ==, shared);
+    g_assert_cmpuint(config_limit(qts, 1, target, 4, 5), ==,
+                     BC_ALLOC_STATUS_INVAL_BLKS);
+    g_assert_cmphex(effective_alloc(qts, 1, sharer), ==, bw_alloc_value(0, 3));
+    g_assert_cmpuint(config_limit(qts, 3, 0, 0, 0), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit(qts, 1, target, 4, 5), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(effective_alloc(qts, 1, sharer), ==, bw_alloc_value(4, 5));
+
+    /* Detaching the sharer alone leaves the unique target unchanged. */
+    g_assert_cmpuint(config_limit_raw(qts, 1, sharer,
+                     unique_alloc_value(0, 0, target)), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(effective_alloc(qts, 1, sharer), ==, 0);
+    g_assert_cmphex(effective_alloc(qts, 1, target), ==, bw_alloc_value(4, 5));
+    g_assert_cmpuint(config_limit_raw(qts, 1, sharer, shared), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+
+    /* Linux retires DATA before CODE, for either initial sharing direction. */
+    g_assert_cmpuint(config_limit(qts, 1, 0, 0, 0), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    if (target == 0) {
+        g_assert_cmphex(effective_alloc(qts, 1, sharer), ==, 0);
+        g_assert_cmphex(read_limit(qts, 1, sharer), ==, shared);
+    } else {
+        g_assert_cmphex(effective_alloc(qts, 1, target), ==,
+                        bw_alloc_value(4, 5));
+    }
+    g_assert_cmpuint(config_limit(qts, 1, 1, 0, 0), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(read_limit(qts, 1, 0), ==, 0);
+    g_assert_cmphex(read_limit(qts, 1, 1), ==, 0);
+
+    /* Reusing the target cannot reactivate a stale alias in the other AT. */
+    g_assert_cmpuint(config_limit(qts, 1, target, 4, 5), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(effective_alloc(qts, 1, sharer), ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_code_shares_data(void)
+{
+    test_shared_entry(0, 1);
+}
+
+static void test_data_shares_code(void)
+{
+    test_shared_entry(1, 0);
+}
+
+static void test_undefined_sharing(void)
+{
+    QTestState *qts = cbqri_start(true);
+
+    /* A shared target, self-reference and unsupported target are undefined. */
+    g_assert_cmpuint(config_limit_raw(qts, 1, 0, shared_alloc_value(1)), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit_raw(qts, 1, 1, shared_alloc_value(0)), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(effective_alloc(qts, 1, 0), ==, UINT64_MAX);
+    g_assert_cmphex(effective_alloc(qts, 1, 1), ==, UINT64_MAX);
+    g_assert_cmpuint(config_limit(qts, 1, 0, 0, 0), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(effective_alloc(qts, 1, 1), ==, 0);
+    g_assert_cmpuint(config_limit_raw(qts, 1, 1, shared_alloc_value(1)), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(effective_alloc(qts, 1, 1), ==, UINT64_MAX);
+    g_assert_cmpuint(config_limit_raw(qts, 1, 1, shared_alloc_value(2)), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(effective_alloc(qts, 1, 1), ==, UINT64_MAX);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     if (qtest_has_machine("virt")) {
+        qtest_add_func("/riscv/cbqri/code-shares-data", test_code_shares_data);
+        qtest_add_func("/riscv/cbqri/data-shares-code", test_data_shares_code);
+        qtest_add_func("/riscv/cbqri/undefined-sharing",
+                       test_undefined_sharing);
         qtest_add_func("/riscv/cbqri/reset", test_bandwidth_reset);
         qtest_add_func("/riscv/cbqri/legacy-reset", test_legacy_reset);
         qtest_add_func("/riscv/cbqri/reset-without-at", test_reset_without_at);
