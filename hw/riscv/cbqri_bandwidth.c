@@ -164,6 +164,11 @@ typedef struct RiscvCbqriBandwidthState {
 
     bool supports_inactive_entry;
 
+    /* Disabled-by-default, one-shot CONFIG_LIMIT failure for PoC testing. */
+    uint16_t fail_inactive_rcid;
+    uint8_t fail_inactive_at;
+    bool fail_inactive_once;
+
     bool supports_mon_op_config_event;
     bool supports_mon_op_read_counter;
 
@@ -252,6 +257,13 @@ static uint32_t bandwidth_config(RiscvCbqriBandwidthState *bc,
         if (reserved > bc->mrbwb) {
             return BC_ALLOC_STATUS_INVAL_BLKS;
         }
+    }
+
+    if (bc->fail_inactive_once && rcid == bc->fail_inactive_rcid &&
+        at == bc->fail_inactive_at && !new_alloc->useShared &&
+        new_alloc->Rbwb == 0 && new_alloc->Mweight == 0) {
+        bc->fail_inactive_once = false;
+        return BC_ALLOC_STATUS_INVAL_BLKS;
     }
 
     /* Save contents of BC_BW_ALLOC register for this rcid and at */
@@ -716,6 +728,12 @@ static const Property riscv_cbqri_bc_properties[] = {
 
     DEFINE_PROP_BOOL("inactive-entry", RiscvCbqriBandwidthState,
                      supports_inactive_entry, false),
+    DEFINE_PROP_UINT16("fail-inactive-rcid", RiscvCbqriBandwidthState,
+                       fail_inactive_rcid, UINT16_MAX),
+    DEFINE_PROP_UINT8("fail-inactive-at", RiscvCbqriBandwidthState,
+                      fail_inactive_at, BC_AT_CODE),
+    DEFINE_PROP_BOOL("fail-inactive-once", RiscvCbqriBandwidthState,
+                     fail_inactive_once, false),
 
     DEFINE_PROP_BOOL("mon_op_config_event", RiscvCbqriBandwidthState,
                      supports_mon_op_config_event, true),

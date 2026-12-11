@@ -409,11 +409,39 @@ static void test_undefined_sharing(void)
     qtest_quit(qts);
 }
 
+
+static void test_inactive_failure(void)
+{
+    QTestState *qts = qtest_initf(
+        "-machine virt -nodefaults -display none "
+        "-device riscv.cbqri.bandwidth,id=bw,mmio_base=0x%x,max_rcids=8,"
+        "nbwblks=16,mrbwb=8,inactive-entry=on,fail-inactive-rcid=1,"
+        "fail-inactive-at=1,fail-inactive-once=on", CBQRI_BASE);
+
+    g_assert_cmpuint(config_limit(qts, 1, 0, 4, 7), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit_raw(qts, 1, 1, shared_alloc_value(0)), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit(qts, 1, 1, 0, 0), ==,
+                     BC_ALLOC_STATUS_INVAL_BLKS);
+    g_assert_cmphex(read_limit(qts, 1, 1), ==, shared_alloc_value(0));
+    g_assert_cmphex(effective_alloc(qts, 1, 1), ==, bw_alloc_value(4, 7));
+    g_assert_cmpuint(config_limit(qts, 1, 1, 0, 0), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmphex(effective_alloc(qts, 1, 1), ==, 0);
+    g_assert_cmpuint(config_limit(qts, 1, 0, 0, 0), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit(qts, 2, 0, 8, 7), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     if (qtest_has_machine("virt")) {
+        qtest_add_func("/riscv/cbqri/inactive-failure", test_inactive_failure);
         qtest_add_func("/riscv/cbqri/code-shares-data", test_code_shares_data);
         qtest_add_func("/riscv/cbqri/data-shares-code", test_data_shares_code);
         qtest_add_func("/riscv/cbqri/undefined-sharing",
