@@ -567,6 +567,11 @@ static void riscv_cbqri_bc_realize(DeviceState *dev, Error **errp)
     RiscvCbqriBandwidthState *bc = RISCV_CBQRI_BC(dev);
     unsigned int bw_alloc_size;
 
+    if (!bc->nb_rcids) {
+        error_setg(errp, "max_rcids must be at least 1");
+        return;
+    }
+
     if (!bc->mmio_base) {
         error_setg(errp, "mmio_base property not set");
         return;
@@ -589,8 +594,32 @@ static void riscv_cbqri_bc_reset(DeviceState *dev)
 {
     RiscvCbqriBandwidthState *bc = RISCV_CBQRI_BC(dev);
 
+    BandwidthAllocation *root;
+    unsigned int num_ats = get_num_ats(bc);
+    uint32_t default_at;
+
     bc->bc_mon_ctl = 0;
     bc->bc_alloc_ctl = 0;
+    memset(bc->bw_allocations, 0,
+           (1 + bc->nb_rcids * num_ats) * sizeof(*bc->bw_allocations));
+
+    /*
+     * Non-zero RCIDs reset to unique inactive entries in extension mode.
+     * Their reset state remains UNSPECIFIED in CBQRI 1.0 mode.
+     *
+     * Keep RCID 0 active. It is the only competitor at reset and can use
+     * all bandwidth. A legacy controller also reserves its full budget.
+     */
+    default_at = bc->supports_at_code && !bc->supports_at_data ?
+                 BC_AT_CODE : BC_AT_DATA;
+    root = get_bw_alloc(bc, 0, default_at);
+    root->Rbwb = bc->supports_inactive_entry ? 0 : bc->mrbwb;
+    root->Mweight = UINT8_MAX;
+    if (bc->supports_at_data && bc->supports_at_code) {
+        root = get_bw_alloc(bc, 0, BC_AT_CODE);
+        root->useShared = true;
+        root->sharedAT = BC_AT_DATA;
+    }
 }
 
 static const Property riscv_cbqri_bc_properties[] = {
@@ -637,7 +666,7 @@ static void riscv_cbqri_bc_class_init(ObjectClass *klass, const void *data)
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
     dc->desc = "RISC-V CBQRI Bandwidth Controller";
     device_class_set_props(dc, riscv_cbqri_bc_properties);
-    dc->legacy_reset = riscv_cbqri_bc_reset;
+    device_class_set_legacy_reset(dc, riscv_cbqri_bc_reset);
     dc->user_creatable = true;
 }
 

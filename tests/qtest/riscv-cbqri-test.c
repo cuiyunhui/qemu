@@ -190,7 +190,100 @@ static void test_code_only_access_type(void)
     g_assert_cmpuint(config_limit(qts, 1, 1, 0, 0), ==,
                      BC_ALLOC_STATUS_SUCCESS);
     g_assert_cmphex(read_limit(qts, 1, 1), ==, bw_alloc_value(0, 0));
+    g_assert_cmpuint(config_limit(qts, 1, 1, 2, 4), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
+    qtest_qmp_eventwait(qts, "RESET");
+    g_assert_cmphex(read_limit(qts, 1, 1), ==, 0);
+    g_assert_cmphex(read_limit(qts, 0, 1), ==,
+                    bw_alloc_value(0, UINT8_MAX));
+    qtest_quit(qts);
+}
 
+
+static void cbqri_reset(QTestState *qts)
+{
+    qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
+    qtest_qmp_eventwait(qts, "RESET");
+}
+
+static void assert_nonzero_reset(QTestState *qts)
+{
+    unsigned int rcid, at;
+
+    g_assert_cmphex(qtest_readq(qts, CBQRI_BASE + BC_ALLOC_CTL), ==, 0);
+    for (rcid = 1; rcid < 8; rcid++) {
+        for (at = 0; at < 2; at++) {
+            g_assert_cmphex(read_limit(qts, rcid, at), ==, 0);
+        }
+    }
+    g_assert_cmphex(read_limit(qts, 0, 0), ==,
+                    bw_alloc_value(0, UINT8_MAX));
+    g_assert_cmphex(read_limit(qts, 0, 1), ==, shared_alloc_value(0));
+}
+
+static void test_bandwidth_reset(void)
+{
+    QTestState *qts = cbqri_start(true);
+
+    assert_nonzero_reset(qts);
+    g_assert_cmpuint(config_limit(qts, 1, 0, 4, 7), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit_raw(qts, 1, 1, shared_alloc_value(0)), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit(qts, 2, 0, 4, 7), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit(qts, 3, 0, 1, 7), ==,
+                     BC_ALLOC_STATUS_INVAL_BLKS);
+
+    cbqri_reset(qts);
+    assert_nonzero_reset(qts);
+    g_assert_cmphex(qtest_readq(qts, CBQRI_BASE + BC_CAPABILITIES) & 0xff,
+                    ==, 0x11);
+    g_assert_cmpuint(config_limit(qts, 3, 0, 8, 7), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    qtest_quit(qts);
+}
+
+static void test_legacy_reset(void)
+{
+    QTestState *qts = cbqri_start(false);
+
+    g_assert_cmphex(read_limit(qts, 0, 0), ==,
+                    bw_alloc_value(8, UINT8_MAX));
+    g_assert_cmphex(read_limit(qts, 0, 1), ==, shared_alloc_value(0));
+    g_assert_cmpuint(config_limit(qts, 0, 0, 1, UINT8_MAX), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    g_assert_cmpuint(config_limit(qts, 1, 0, 6, 7), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    cbqri_reset(qts);
+    g_assert_cmphex(read_limit(qts, 0, 0), ==,
+                    bw_alloc_value(8, UINT8_MAX));
+    g_assert_cmphex(read_limit(qts, 0, 1), ==, shared_alloc_value(0));
+    g_assert_cmphex(qtest_readq(qts, CBQRI_BASE + BC_CAPABILITIES) & 0xff,
+                    ==, 0x10);
+    g_assert_cmpuint(config_limit(qts, 1, 0, 0, 0), ==,
+                     BC_ALLOC_STATUS_INVAL_BLKS);
+    qtest_quit(qts);
+}
+
+static void test_reset_without_at(void)
+{
+    QTestState *qts = qtest_initf(
+        "-machine virt -nodefaults -display none "
+        "-device riscv.cbqri.bandwidth,mmio_base=0x%x,max_rcids=8,"
+        "nbwblks=16,mrbwb=8,inactive-entry=on,at_data=off,at_code=off",
+        CBQRI_BASE);
+    unsigned int rcid;
+
+    g_assert_cmpuint(config_limit(qts, 1, 0, 4, 7), ==,
+                     BC_ALLOC_STATUS_SUCCESS);
+    cbqri_reset(qts);
+    for (rcid = 1; rcid < 8; rcid++) {
+        g_assert_cmphex(read_limit(qts, rcid, 0), ==, 0);
+    }
+    g_assert_cmphex(read_limit(qts, 0, 0), ==,
+                    bw_alloc_value(0, UINT8_MAX));
     qtest_quit(qts);
 }
 
@@ -199,6 +292,9 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
 
     if (qtest_has_machine("virt")) {
+        qtest_add_func("/riscv/cbqri/reset", test_bandwidth_reset);
+        qtest_add_func("/riscv/cbqri/legacy-reset", test_legacy_reset);
+        qtest_add_func("/riscv/cbqri/reset-without-at", test_reset_without_at);
         qtest_add_func("/riscv/cbqri/legacy-rejects-zero-rbwb",
                        test_legacy_rejects_zero_rbwb);
         qtest_add_func("/riscv/cbqri/inactive-entry", test_inactive_entry);
