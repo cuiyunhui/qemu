@@ -80,6 +80,7 @@ run-test-ssqosassoc: test-ssqosassoc
 	  grep -q 'priv:0$(comma) virt:0$(comma) rcid:5$(comma) mcid:42' $<.trace && \
 	  grep -q 'priv:1$(comma) virt:0$(comma) rcid:1$(comma) mcid:10' $<.trace && \
 	  grep -q 'priv:1$(comma) virt:0$(comma) rcid:1$(comma) mcid:42' $<.trace && \
+	  grep -q 'priv:1$(comma) virt:0$(comma) rcid:5$(comma) mcid:10' $<.trace && \
 	  grep -q 'priv:1$(comma) virt:0$(comma) rcid:5$(comma) mcid:42' $<.trace && \
 	  grep -q 'priv:1$(comma) virt:1$(comma) rcid:5$(comma) mcid:42' $<.trace && \
 	  rm -f $<.trace)
