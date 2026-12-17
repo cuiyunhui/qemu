@@ -52,7 +52,8 @@ _start:
 	mret
 
 user:
-	/* Three traps exercise full, RCID-only, and disabled association. */
+	/* Check full, allocation-only, monitoring-only and disabled states. */
+	ecall
 	ecall
 	ecall
 	ecall
@@ -72,6 +73,8 @@ supervisor_trap:
 	lw	t1, 0(t0)
 	beqz	t1, rcid_only
 	li	t2, 1
+	beq	t1, t2, mcid_only
+	li	t2, 2
 	beq	t1, t2, disable_assoc
 	li	a0, 0
 	ecall
@@ -84,10 +87,18 @@ rcid_only:
 	sw	t1, 0(t0)
 	sret
 
+mcid_only:
+	/* Override monitoring alone; allocation still uses task RCID=5. */
+	li	t2, 0x900a0001
+	csrw	CSR_SRMCFG_ASSOC, t2
+	li	t1, 2
+	sw	t1, 0(t0)
+	sret
+
 disable_assoc:
 	/* Clearing ASSOC_EN restores the task RCID and MCID in S-mode. */
 	csrw	CSR_SRMCFG_ASSOC, zero
-	li	t1, 2
+	li	t1, 3
 	sw	t1, 0(t0)
 	sret
 
@@ -118,6 +129,9 @@ enter_vs:
 	mret
 
 host_enter_guest:
+	/* VS selection must be tested while the host override is enabled. */
+	li	t0, 0x900a1001
+	csrw	CSR_SRMCFG_ASSOC, t0
 	/* SRET with hstatus.SPV=1 and sstatus.SPP=1 enters VS-mode. */
 	li	t0, 0x100
 	csrs	sstatus, t0
