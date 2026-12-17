@@ -22,6 +22,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
@@ -165,6 +166,17 @@ typedef struct RiscvCbqriBandwidthState {
 
     bool supports_inactive_entry;
 
+    /* Disabled-by-default CONFIG_LIMIT failure injection for PoC testing. */
+    uint16_t fail_inactive_rcid;
+    uint8_t fail_inactive_at;
+    bool fail_inactive_once;
+    uint32_t fail_inactive_count;
+    uint16_t fail_active_rcid;
+    uint8_t fail_active_at;
+    uint32_t fail_active_count;
+    uint32_t fail_active_rbwb;
+    uint32_t fail_active_mweight;
+    bool fail_active_after_update;
 
     bool supports_mon_op_config_event;
     bool supports_mon_op_read_counter;
@@ -259,6 +271,33 @@ static uint32_t bandwidth_config(RiscvCbqriBandwidthState *bc,
         }
     }
 
+    if (bc->fail_active_count && rcid == bc->fail_active_rcid &&
+        at == bc->fail_active_at && !new_alloc->useShared &&
+        (new_alloc->Rbwb || new_alloc->Mweight) &&
+        (bc->fail_active_rbwb == UINT32_MAX ||
+         bc->fail_active_rbwb == new_alloc->Rbwb) &&
+        (bc->fail_active_mweight == UINT32_MAX ||
+         bc->fail_active_mweight == new_alloc->Mweight)) {
+        bc->fail_active_count--;
+        if (bc->fail_active_after_update) {
+            *bw_alloc = *new_alloc;
+        }
+        return BC_ALLOC_STATUS_INVAL_BLKS;
+    }
+
+    /* Do not consume the fault when checking an already inactive entry. */
+    if ((bc->fail_inactive_once || bc->fail_inactive_count) &&
+        rcid == bc->fail_inactive_rcid && at == bc->fail_inactive_at &&
+        !new_alloc->useShared && new_alloc->Rbwb == 0 &&
+        new_alloc->Mweight == 0 &&
+        (bw_alloc->useShared || bw_alloc->Rbwb || bw_alloc->Mweight)) {
+        bc->fail_inactive_once = false;
+        if (bc->fail_inactive_count) {
+            bc->fail_inactive_count--;
+        }
+        return BC_ALLOC_STATUS_INVAL_BLKS;
+    }
+
     /* Save contents of BC_BW_ALLOC register for this rcid and at */
     *bw_alloc = *new_alloc;
     return BC_ALLOC_STATUS_SUCCESS;
@@ -290,8 +329,60 @@ static bool is_valid_at(RiscvCbqriBandwidthState *bc, uint32_t at)
 }
 
 
+static bool bandwidth_at_supported(RiscvCbqriBandwidthState *bc, uint32_t at)
+{
+    return is_valid_at(bc, at) ||
+           (at == BC_AT_DATA && !bc->supports_at_data &&
+            !bc->supports_at_code);
+}
 
+static const BandwidthAllocation *
+bandwidth_effective_alloc(RiscvCbqriBandwidthState *bc, uint32_t rcid,
+                          uint32_t at)
+{
+    const BandwidthAllocation *alloc;
 
+    if (rcid >= bc->nb_rcids || !bandwidth_at_supported(bc, at)) {
+        return NULL;
+    }
+    alloc = get_bw_alloc(bc, rcid, at);
+    if (alloc->useShared) {
+        if (!bandwidth_at_supported(bc, alloc->sharedAT)) {
+            return NULL;
+        }
+        alloc = get_bw_alloc(bc, rcid, alloc->sharedAT);
+        if (alloc->useShared) {
+            return NULL;
+        }
+    }
+    if (!bc->supports_inactive_entry && alloc->Rbwb == 0) {
+        return NULL;
+    }
+    return alloc;
+}
+
+/*
+ * Read-only QOM diagnostics for the control-plane PoC. READ_LIMIT continues
+ * to return the stored entry. This does not model bandwidth arbitration.
+ * UINT64_MAX denotes an undefined allocation (invalid sharing target).
+ */
+static void bandwidth_get_effective_alloc(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    RiscvCbqriBandwidthState *bc = RISCV_CBQRI_BC(obj);
+    unsigned int index = GPOINTER_TO_UINT(opaque);
+    unsigned int num_ats = get_num_ats(bc);
+    const BandwidthAllocation *alloc;
+    uint64_t value = UINT64_MAX;
+
+    alloc = bandwidth_effective_alloc(bc, index / num_ats, index % num_ats);
+    if (alloc) {
+        value = FIELD_DP64(0, BC_BW_ALLOC, Rbwb, alloc->Rbwb);
+        value = FIELD_DP64(value, BC_BW_ALLOC, Mweight, alloc->Mweight);
+    }
+    visit_type_uint64(v, name, &value, errp);
+}
 
 static void riscv_cbqri_bc_write_mon_ctl(RiscvCbqriBandwidthState *bc,
                                          uint64_t value)
@@ -578,6 +669,7 @@ static void riscv_cbqri_bc_realize(DeviceState *dev, Error **errp)
 {
     RiscvCbqriBandwidthState *bc = RISCV_CBQRI_BC(dev);
     unsigned int bw_alloc_size;
+    unsigned int rcid, at;
 
     if (!bc->nb_rcids) {
         error_setg(errp, "max_rcids must be at least 1");
@@ -600,6 +692,21 @@ static void riscv_cbqri_bc_realize(DeviceState *dev, Error **errp)
     assert(bc->bw_allocations == NULL);
     bw_alloc_size = 1 + bc->nb_rcids * get_num_ats(bc);
     bc->bw_allocations = g_new0(BandwidthAllocation, bw_alloc_size);
+
+    for (rcid = 0; rcid < bc->nb_rcids; rcid++) {
+        for (at = 0; at < get_num_ats(bc); at++) {
+            g_autofree char *name = NULL;
+            unsigned int index = rcid * get_num_ats(bc) + at;
+
+            if (!bandwidth_at_supported(bc, at)) {
+                continue;
+            }
+            name = g_strdup_printf("effective-allocation[%u][%u]", rcid, at);
+            object_property_add(OBJECT(dev), name, "uint64",
+                                bandwidth_get_effective_alloc, NULL, NULL,
+                                GUINT_TO_POINTER(index));
+        }
+    }
 
     memory_region_init_io(&bc->mmio, OBJECT(dev), &riscv_cbqri_bc_ops,
                           bc, TYPE_RISCV_CBQRI_BC".mmio", 4 * 1024);
@@ -667,6 +774,26 @@ static const Property riscv_cbqri_bc_properties[] = {
 
     DEFINE_PROP_BOOL("inactive-entry", RiscvCbqriBandwidthState,
                      supports_inactive_entry, false),
+    DEFINE_PROP_UINT16("fail-inactive-rcid", RiscvCbqriBandwidthState,
+                       fail_inactive_rcid, UINT16_MAX),
+    DEFINE_PROP_UINT8("fail-inactive-at", RiscvCbqriBandwidthState,
+                      fail_inactive_at, BC_AT_CODE),
+    DEFINE_PROP_BOOL("fail-inactive-once", RiscvCbqriBandwidthState,
+                     fail_inactive_once, false),
+    DEFINE_PROP_UINT32("fail-inactive-count", RiscvCbqriBandwidthState,
+                      fail_inactive_count, 0),
+    DEFINE_PROP_UINT16("fail-active-rcid", RiscvCbqriBandwidthState,
+                      fail_active_rcid, UINT16_MAX),
+    DEFINE_PROP_UINT8("fail-active-at", RiscvCbqriBandwidthState,
+                     fail_active_at, BC_AT_CODE),
+    DEFINE_PROP_UINT32("fail-active-count", RiscvCbqriBandwidthState,
+                      fail_active_count, 0),
+    DEFINE_PROP_UINT32("fail-active-rbwb", RiscvCbqriBandwidthState,
+                      fail_active_rbwb, UINT32_MAX),
+    DEFINE_PROP_UINT32("fail-active-mweight", RiscvCbqriBandwidthState,
+                      fail_active_mweight, UINT32_MAX),
+    DEFINE_PROP_BOOL("fail-active-after-update", RiscvCbqriBandwidthState,
+                     fail_active_after_update, false),
 
     DEFINE_PROP_BOOL("mon_op_config_event", RiscvCbqriBandwidthState,
                      supports_mon_op_config_event, true),
