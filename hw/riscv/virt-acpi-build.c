@@ -318,77 +318,45 @@ static u_int8_t gatherCbqriDetails(RISCVVirtState *vs, RQSC rqsc[])
  * RQSC Table
  *
  */
-static void build_rqsc(GArray *table_data,
-                       BIOSLinker *linker,
+static void build_rqsc(GArray *table_data, BIOSLinker *linker,
                        RISCVVirtState *s)
 {
-    int numCbqriControllers = 0;
-    /* Support for upto 10 CBQRI controllers */
     RQSC rqsc[10];
-    int i = 0;
-
+    unsigned int num_controllers, i, j;
     AcpiTable table = { .sig = "RQSC", .rev = 1, .oem_id = s->oem_id,
-                        .oem_table_id = s->oem_table_id };
+                       .oem_table_id = s->oem_table_id };
 
     acpi_table_begin(&table, table_data);
-
-    numCbqriControllers = gatherCbqriDetails(s, rqsc);
-
-    /* Number of QoS Controllers */
-    build_append_int_noprefix(table_data, numCbqriControllers, 4);
-
-    for (i = 0; i < numCbqriControllers; i++) {
-        /* Controller Type */
+    num_controllers = gatherCbqriDetails(s, rqsc);
+    build_append_int_noprefix(table_data, num_controllers, 4);
+    for (i = 0; i < num_controllers; i++) {
         build_append_int_noprefix(table_data, rqsc[i].controllerType, 1);
-        /* Reserved */
         build_append_int_noprefix(table_data, 0, 1);
-        /* Length */
-        build_append_int_noprefix(table_data, 24 /* ctrl */ + 20 /* res */, 2);
-        /* Controller register interface address */
-        build_append_gas(table_data,
-                AML_AS_SYSTEM_MEMORY,
-                0,
-                0,
-                4,
-                rqsc[i].mmio_base);
-        /* RCID Count */
+        build_append_int_noprefix(table_data,
+                                 24 + 20 * rqsc[i].resource_count, 2);
+        build_append_gas(table_data, AML_AS_SYSTEM_MEMORY, 0, 0, 4,
+                         rqsc[i].mmio_base);
         build_append_int_noprefix(table_data, rqsc[i].rcidCount, 2);
-        /* MCID Count */
         build_append_int_noprefix(table_data, rqsc[i].mcidCount, 2);
-        /* Controller Flags*/
         build_append_int_noprefix(table_data, 0, 2);
-        /* Number of Resources hard coded to 1 for QEMU */
-        build_append_int_noprefix(table_data, 1, 2);
+        build_append_int_noprefix(table_data, rqsc[i].resource_count, 2);
 
-        /* Resource Structure per Controller */
-        /* Resource Type  - Setting to the same as Controller Type for now */
-        build_append_int_noprefix(table_data, rqsc[i].controllerType, 1);
-        /* Reserved */
-        build_append_int_noprefix(table_data, 0, 1);
-        /* Length of Resource Structure */
-        build_append_int_noprefix(table_data, 20, 2);
-        /* Resource Flags */
-        build_append_int_noprefix(table_data, 0, 2);
-        /* Reserved */
-        build_append_int_noprefix(table_data, 0, 1);
-        /* Resource ID type matches the controller type. */
-        build_append_int_noprefix(table_data, rqsc[i].controllerType, 1);
-        /*
-         * Cache controllers use the PPTT cache ID derived from the MMIO
-         * page offset. The virt machine has one memory proximity domain,
-         * numbered zero, for bandwidth controllers.
-         */
-        uint64_t offset = rqsc[i].mmio_base & 0x000F000;
-        uint64_t id = rqsc[i].controllerType == 0 ?
-                      (offset >> 12) + 0x40 : 0;
-        /* Resource ID 1 DWORD 1 CacheID or Proximity Domain */
-        build_append_int_noprefix(table_data, id, 4);
-        /* Resource ID 1 DWORD 2 Reserved */
-        build_append_int_noprefix(table_data, 0x00, 4);
-        /* Resrouce ID 2 */
-        build_append_int_noprefix(table_data, 0x00, 4);
+        /* Optional repeated descriptors exercise variable RQSC records. */
+        for (j = 0; j < rqsc[i].resource_count; j++) {
+            uint64_t offset = rqsc[i].mmio_base & 0x000F000;
+            uint64_t id = rqsc[i].controllerType == 0 ?
+                          (offset >> 12) + 0x40 : 0;
+
+            build_append_int_noprefix(table_data, rqsc[i].controllerType, 1);
+            build_append_int_noprefix(table_data, 0, 1);
+            build_append_int_noprefix(table_data, 20, 2);
+            build_append_int_noprefix(table_data, 0, 2);
+            build_append_int_noprefix(table_data, 0, 1);
+            build_append_int_noprefix(table_data, rqsc[i].controllerType, 1);
+            build_append_int_noprefix(table_data, id, 8);
+            build_append_int_noprefix(table_data, 0, 4);
+        }
     }
-
     acpi_table_end(linker, &table);
 }
 

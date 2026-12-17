@@ -738,6 +738,7 @@ void get_cc_details(DeviceState *ds, const char *type, RQSC *rqsc)
         rqsc->mmio_base = ccs->mmio_base;
         rqsc->rcidCount = ccs->nb_rcids;
         rqsc->mcidCount = ccs->nb_mcids;
+        rqsc->resource_count = 1;
     }
 }
 

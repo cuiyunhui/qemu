@@ -87,6 +87,7 @@ typedef struct _RQSC {
     u_int64_t mmio_base;
     u_int16_t rcidCount;
     u_int16_t mcidCount;
+    uint16_t resource_count;
 } RQSC;
 
 void get_bc_details(DeviceState *ds, const char *type, RQSC *rqsc);
